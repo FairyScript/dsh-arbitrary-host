@@ -16,13 +16,19 @@
 # global dsh update (re-syncs the client bundle), or if the global install
 # path changed.
 #
+# The global dsh install is located regardless of how dsh was installed — bun
+# global (`bun i -g`), npm (`npm i -g`), or pnpm (`pnpm i -g`) — by resolving
+# the `dsh` binary on PATH (`which dsh`) and walking up, with the standard
+# bun / npm / pnpm global layouts as fallbacks.
+#
 # Environment:
 #   DSH_PROFILE              profile name to install into (default: web)
-#   DSH_GLOBAL_NODE_MODULES  override the bun global node_modules path
-#                            (default: $BUN_INSTALL/install/global/node_modules,
-#                            else derived from the `dsh` binary)
+#   DSH_GLOBAL_NODE_MODULES  override the global node_modules that holds the
+#                            shipped @deepseek-ai packages (default: derived
+#                            from `which dsh`, $BUN_INSTALL, or npm/pnpm root -g)
 #
-# Requires write access to $DSH_HOME/profiles (usually ~/.dsh) and pnpm.
+# Requires write access to $DSH_HOME/profiles (usually ~/.dsh), `node`, `dsh`,
+# and `pnpm` on PATH.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,25 +36,30 @@ plugin="${here}/plugin"
 connection="${here}/connection-plugin"
 profile="${DSH_PROFILE:-web}"
 
+command -v node >/dev/null 2>&1 || { echo "error: node not found on PATH" >&2; exit 1; }
+command -v dsh  >/dev/null 2>&1 || { echo "error: dsh not found on PATH (is dsh installed?)" >&2; exit 1; }
+
 # --- locate the global node_modules holding the shipped @deepseek-ai packages
-# (the "dsh installation root"). Tried in order:
-#   1. DSH_GLOBAL_NODE_MODULES (explicit override)
-#   2. the bun layout: ${BUN_INSTALL:-~/.bun}/install/global/node_modules
-#   3. walk up from the resolved `dsh` binary until the shipped package is found
-global_node_modules="${DSH_GLOBAL_NODE_MODULES:-}"
-if [ -z "${global_node_modules}" ]; then
-  candidate="${BUN_INSTALL:-${HOME}/.bun}/install/global/node_modules"
-  if [ -f "${candidate}/@deepseek-ai/dsh-client-connection/lib/client.js" ]; then
-    global_node_modules="${candidate}"
-  fi
+# (the "dsh installation root"). Candidates are tried in order; the first one
+# that actually contains the shipped client bundle wins.
+shipped_rel="@deepseek-ai/dsh-client-connection/lib/client.js"
+has_shipped() { [ -f "${1}/${shipped_rel}" ]; }
+
+global_node_modules=""
+# 1) explicit override
+if [ -n "${DSH_GLOBAL_NODE_MODULES:-}" ] && has_shipped "${DSH_GLOBAL_NODE_MODULES}"; then
+  global_node_modules="${DSH_GLOBAL_NODE_MODULES}"
 fi
+# 2) `which dsh`: resolve the binary's real location and walk up. Works for bun
+#    and npm (bin symlink -> package). pnpm's global bin is a shim script, so
+#    if this finds nothing the layout candidates below take over.
 if [ -z "${global_node_modules}" ]; then
   dsh_bin="$(command -v dsh 2>/dev/null || true)"
   if [ -n "${dsh_bin}" ]; then
     dsh_real="$(readlink -f "${dsh_bin}" 2>/dev/null || printf '%s' "${dsh_bin}")"
     candidate="$(dirname "${dsh_real}")"
     while [ "${candidate}" != "/" ]; do
-      if [ -f "${candidate}/@deepseek-ai/dsh-client-connection/lib/client.js" ]; then
+      if has_shipped "${candidate}"; then
         global_node_modules="${candidate}"
         break
       fi
@@ -56,12 +67,29 @@ if [ -z "${global_node_modules}" ]; then
     done
   fi
 fi
-shipped_connection_client="${global_node_modules}/@deepseek-ai/dsh-client-connection/lib/client.js"
-if [ ! -f "${shipped_connection_client}" ]; then
+# 3) standard layouts: bun global, then npm -g, then pnpm -g
+if [ -z "${global_node_modules}" ] && has_shipped "${BUN_INSTALL:-${HOME}/.bun}/install/global/node_modules"; then
+  global_node_modules="${BUN_INSTALL:-${HOME}/.bun}/install/global/node_modules"
+fi
+if [ -z "${global_node_modules}" ] && command -v npm >/dev/null 2>&1; then
+  npm_root="$(npm root -g 2>/dev/null || true)"
+  if [ -n "${npm_root}" ] && has_shipped "${npm_root}"; then
+    global_node_modules="${npm_root}"
+  fi
+fi
+if [ -z "${global_node_modules}" ] && command -v pnpm >/dev/null 2>&1; then
+  pnpm_root="$(pnpm root -g 2>/dev/null || true)"
+  if [ -n "${pnpm_root}" ] && has_shipped "${pnpm_root}"; then
+    global_node_modules="${pnpm_root}"
+  fi
+fi
+
+shipped_connection_client="${global_node_modules}/${shipped_rel}"
+if [ -z "${global_node_modules}" ] || [ ! -f "${shipped_connection_client}" ]; then
   echo "error: cannot locate the global dsh install (shipped client not found)" >&2
-  echo "  looked at: ${global_node_modules:-<none yet>}" >&2
-  echo "  hint: set DSH_GLOBAL_NODE_MODULES to your bun global node_modules" >&2
-  echo "        (usually \$BUN_INSTALL/install/global/node_modules) and re-run" >&2
+  echo "  'which dsh' resolves to: $(command -v dsh 2>/dev/null || echo '<not on PATH>')" >&2
+  echo "  hint: set DSH_GLOBAL_NODE_MODULES to the global node_modules that" >&2
+  echo "        contains @deepseek-ai/dsh-client-connection and re-run" >&2
   exit 1
 fi
 

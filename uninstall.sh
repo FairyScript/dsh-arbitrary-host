@@ -12,6 +12,10 @@
 # Idempotent: packages that are not installed are skipped. Restart any running
 # `dsh web` for the change to take effect.
 #
+# Works regardless of how dsh itself was installed (bun / npm / pnpm global):
+# it only talks to `dsh plugin --profile <name> remove` and cleans the plugin
+# dirs; no global path of the dsh installation is referenced.
+#
 # Environment:
 #   DSH_PROFILE   profile name to uninstall from (default: web)
 set -euo pipefail
@@ -20,6 +24,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 plugin="${here}/plugin"
 connection="${here}/connection-plugin"
 profile="${DSH_PROFILE:-web}"
+
+command -v dsh >/dev/null 2>&1 || { echo "error: dsh not found on PATH (is dsh installed?)" >&2; exit 1; }
 
 profile_dir="${DSH_HOME:-${HOME}/.dsh}/profiles/${profile}"
 manifest="${profile_dir}/package.json"
