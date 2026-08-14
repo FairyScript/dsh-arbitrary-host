@@ -1,0 +1,68 @@
+# dsh-arbitrary-host bundle patch — a LATER bundle layer than
+# @deepseek-ai/dsh-web-app, so these id-targeted entries win
+# (last write per row; whole-row config replacement).
+#
+# The patch dialect cannot change a row's `name` (implementation), so each
+# shipped row we replace is DISABLED and a replacement row with the same
+# service identity is INSERTED under a new id. The replacements restate the
+# shipped row's full config.
+
+# --- disable the shipped rows we replace -----------------------------------
+
+- id: web-startup
+  disabled: true
+
+- id: webserver
+  disabled: true
+
+- id: web-runtime
+  disabled: true
+
+- id: connection
+  disabled: true
+
+# --- insert our replacements (same service identities) ----------------------
+
+- insert:
+    # Ordinary provider for the parsed Web flags — identical to the shipped
+    # @deepseek-ai/dsh-web-app/startup except that any --host value is
+    # accepted verbatim (no --host 0.0.0.0 rejection).
+    - id: web-startup-arbitrary-host
+      name: 'dsh-arbitrary-host/startup'
+
+    # Plain route-registration carrier — the shipped
+    # @deepseek-ai/dsh-host-webserver class subclassed with a relaxed
+    # bind-host schema (any host string), so the caller's --host reaches
+    # node:http server.listen unchanged.
+    - id: webserver-arbitrary-host
+      name: 'dsh-arbitrary-host/webserver'
+      inject: [webStartup]
+      config:
+        host: !!js ctx.webStartup.host ?? '127.0.0.1'
+        port: !!js ctx.webStartup.port ?? 3080
+
+    # Web glue — same duties as the shipped web-runtime row (dist serving
+    # through our gated frontend-static, LAN trust with concrete-IP-literal
+    # derivation, harness-source + web-surface prompt sections, DSH_WEB_URL
+    # shell variable, URL line), mounting the secure-context gate in front of
+    # the SPA.
+    - id: web-runtime-arbitrary-host
+      name: 'dsh-arbitrary-host/glue'
+      inject: [webStartup]
+      config:
+        printUrl: true
+        surfaceContext: true
+        trustedHosts: !!js ctx.webStartup.trustedHosts
+
+    # Web transport — the shipped @deepseek-ai/dsh-client-connection with the
+    # loopback-only privileged-method gate made configurable. `privilegedMethods: []`
+    # (default) means a declared --trusted-host domain may also use the
+    # settings/credentials/agentPreset plane; the outer DNS-rebinding fence
+    # (trustedHosts) still binds every request, so nothing is exposed to
+    # un-declared hosts. Loopback keeps working exactly as before.
+    - id: connection-arbitrary-host
+      name: 'dsh-arbitrary-host-connection'
+      inject: [webRuntime]
+      config:
+        trustedHosts: !!js ctx.webRuntime.trustedHosts
+        privilegedMethods: []

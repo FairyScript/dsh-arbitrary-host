@@ -1,0 +1,158 @@
+# dsh web — arbitrary `--host` (non-invasive bundle)
+
+`dsh web` originally restricts the bind host:
+
+1. `dsh-web-app/lib/startup.js` — rejects `--host 0.0.0.0` outright (usage error).
+2. `dsh-host-webserver/lib/index.js` — the `webServer` config schema only
+   accepts the literals `127.0.0.1` or `0.0.0.0`, so no other host (e.g. a
+   concrete LAN IP) can be configured.
+3. `dsh-web-app/lib/index.js` (`resolveLanTrust`) — the `/api` browser-trust
+   fence auto-derives trusted authorities only for the `0.0.0.0` bind.
+
+This bundle removes those restrictions: **any `--host` value is accepted
+verbatim** and handed to `node:http` `server.listen`, and the app refuses to
+load from a non-secure browser origin instead of booting half-broken.
+
+## How it is wired (zero modification of shipped files)
+
+The global dsh installation is untouched (wherever bun keeps it — `install.sh`
+locates it dynamically). Instead, a small bundle package `plugin/` is
+registered as an extra **bundle layer** of the web profile through the
+official mechanism:
+
+```sh
+dsh plugin --profile web add ./plugin
+```
+
+That runs `pnpm add` in the profile and `reconcilePlugins` appends
+`dsh-arbitrary-host` to `dsh.profile.bundles` (now
+`[@deepseek-ai/dsh-base, @deepseek-ai/dsh-web-app, dsh-arbitrary-host]`).
+The dependency is a pnpm `link:` — the plugin dir stays the single source of
+truth, so edits are live (no reinstall for code changes).
+
+The bundle's `cordis.patch.yml` uses the include patch dialect:
+the shipped `web-startup` / `webserver` / `web-runtime` rows are **disabled**
+and replacement rows are **inserted** under new ids. (The dialect cannot
+change a row's `name` — "name mismatch, skipping" — so disable + insert is
+the only non-invasive way to swap an implementation.)
+
+### Update behavior
+
+- Global `dsh` updates never touch the profile, and nothing in the bundle
+  edits a shipped file, so an update cannot "lose" these changes.
+- The replacements **import the current shipped packages**: `webserver.js`
+  subclasses the shipped `WebServer` (only the `host` schema is widened),
+  `frontend-static.js` reuses the shipped `serveStatic`, and `glue.js`
+  reuses the shipped `webAppInternals.resolveDistIndex`. When the global
+  packages update, the new code flows into the bundle automatically.
+- What can need attention after an update: if a shipped row id or service
+  contract changes, the disabled ids / glue may need small adjustments
+  (visible immediately in `dsh web --dump-config`). The plugin's
+  `node_modules` symlink (below) must point at the current global install.
+
+## The changes
+
+- `plugin/lib/startup.js` — shipped startup minus the `--host 0.0.0.0`
+  rejection (only the non-numeric `--port` check remains).
+- `plugin/lib/webserver.js` — `WebServer` subclass with
+  `host: z.string().required()` (any host string reaches `server.listen`).
+- `plugin/lib/glue.js` — web-runtime glue mounting the gated
+  `frontend-static`, with `resolveLanTrust` also deriving a concrete
+  non-loopback **IP-literal** bind host as a trusted `/api` authority.
+  Hostname binds stay caller-declared (`--trusted-host`); the fence's
+  loopback and cross-site checks are untouched.
+- `plugin/lib/frontend-static.js` — **secure-context gate**: the Web shell
+  depends on `crypto.randomUUID`, which browsers expose only in secure
+  contexts (HTTPS, or localhost). Over plain HTTP on a LAN IP or hostname the
+  app would boot half-broken (lists fail, "add workspace" throws
+  `crypto.randomUUID is not a function`), so the fallback returns a
+  self-contained 403 guidance page (Chinese/English) instead, pointing to:
+  loopback on the host, an HTTPS reverse proxy (`X-Forwarded-Proto: https`
+  passes the gate), or a browser "insecure origins treated as secure" flag.
+  `/api` and `/plugins` routes are untouched, so scripts/curl keep working.
+- `connection-plugin/` — **connection row replacement** (`dsh-arbitrary-host-connection`)
+  - The shipped `@deepseek-ai/dsh-client-connection` pins a set of methods
+    (`settings.*`, `credentials.*`, `agentPreset.*`, `host.pickDirectory`,
+    `host.openPath`, `llm.discoverModels`) to **loopback only** by design.
+    Over a reverse-proxy domain these returned
+    `transport failure for /api/settings.describe: HTTP 403`.
+  - The replacement is the shipped transport verbatim (reuses the shipped
+    `HostConnectionService`, `toFetchHandler`, fence, bridge, and WebSocket
+    downlinks; the browser client bundle is a copy of the shipped one with
+    only the registration id restamped, re-synced by `install.sh`), with the
+    loopback-only gate driven by a new row config
+    `privilegedMethods` (default `[]` = none privileged).
+  - With `privilegedMethods: []` every method still passes the outer
+    DNS-rebinding fence (`trustedHosts`), so **only loopback or a declared
+    `--trusted-host` authority** reaches the configuration plane;
+    un-declared hosts stay 403 (verified). Relaxing the plane is the
+    deployment's deliberate choice — `trustedHosts` is explicitly not
+    authentication. Re-lock specific methods by listing them in
+    `privilegedMethods` in `cordis.patch.yml`.
+
+## Files
+
+```
+plugin/                  the bundle package (pnpm link: dep of the web profile)
+  package.json           name, exports map, dsh.bundle.patch manifest
+  cordis.patch.yml       disable shipped rows + insert replacements
+  lib/startup.js         web-startup replacement
+  lib/webserver.js       WebServer subclass (relaxed host schema)
+  lib/frontend-static.js gated SPA server (reuses shipped serveStatic)
+  lib/glue.js            web-runtime replacement (LAN trust + gate mount)
+  node_modules -> global install   (lets the plugin's own imports resolve)
+connection-plugin/       connection row replacement (plain profile dependency)
+  lib/index.js           shipped transport, configurable privilegedMethods
+  lib/client.js          shipped client bundle, id restamped (generated by install.sh)
+  node_modules -> global install
+install.sh               registers both packages via `dsh plugin` (idempotent)
+uninstall.sh             removes both packages again (idempotent, inverse of install)
+```
+
+## Setup
+
+```sh
+./install.sh          # needs write access to ~/.dsh (and pnpm on PATH)
+dsh web --dump-config | grep arbitrary-host   # confirm the rows
+```
+
+Both scripts honor `DSH_PROFILE` (default `web`); `install.sh` also honors
+`DSH_GLOBAL_NODE_MODULES` to point at a non-standard bun global
+`node_modules`. No machine-specific path is hardcoded anywhere.
+
+## Uninstall
+
+```sh
+./uninstall.sh        # idempotent; restores the shipped rows automatically
+```
+
+`uninstall.sh` removes both packages from the profile's dependencies
+(`dsh plugin ... remove` reconciles `dsh.profile.bundles`), so the shipped
+`web-startup` / `webserver` / `web-runtime` / `connection` rows come back on
+the next boot, and cleans the `node_modules` symlinks / sync marker that
+`install.sh` created inside the plugin dirs. Your source files are never
+touched.
+
+## Usage
+
+```sh
+dsh web --host 0.0.0.0            # all interfaces
+dsh web --host 192.168.1.5        # one LAN address (auto-trusted for /api)
+dsh web --host myhost.local --trusted-host myhost.local   # name bind: declare it
+dsh web --port 0                  # OS-assigned port (unchanged)
+```
+
+**Reverse proxy:** forward the original `Host` (bare hostname) and set
+`X-Forwarded-Proto: https`, and start dsh with
+`--trusted-host <public-hostname>` — otherwise the `/api` browser-trust fence
+rejects the proxied hostname (`transport failure ... HTTP 403`). The
+`dsh-arbitrary-host-connection` row also relaxes the loopback-only
+configuration plane (`settings.*`, `credentials.*`, `agentPreset.*`, ...) to
+declared trusted authorities; un-declared hosts remain 403.
+
+**LAN access caveat:** the plain-HTTP LAN origin shows the 403 guidance page
+by design (see `frontend-static.js`).
+
+## License
+
+MIT — see [LICENSE](./LICENSE) in this directory.
