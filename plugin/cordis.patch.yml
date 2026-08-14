@@ -59,9 +59,11 @@
     # (default) means a declared --trusted-host domain may also use the
     # settings/credentials/agentPreset plane; the outer DNS-rebinding fence
     # (trustedHosts) still binds every request, so nothing is exposed to
-    # un-declared hosts. Loopback keeps working exactly as before.
+    # un-declared hosts. Loopback keeps working exactly as before. The row name
+    # is the bare package name (like dsh-webui-auth): its main export is this
+    # implementation and its ./client export is the restamped client bundle.
     - id: connection-arbitrary-host
-      name: 'dsh-arbitrary-host-connection'
+      name: 'dsh-arbitrary-host'
       inject: [webRuntime]
       config:
         trustedHosts: !!js ctx.webRuntime.trustedHosts

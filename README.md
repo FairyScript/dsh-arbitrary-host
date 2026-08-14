@@ -15,9 +15,9 @@ load from a non-secure browser origin instead of booting half-broken.
 
 ## How it is wired (zero modification of shipped files)
 
-The global dsh installation is untouched (wherever it lives — the installers
-locate it dynamically, see below). Instead, a small bundle package `plugin/` is
-registered as an extra **bundle layer** of the web profile through the
+The global dsh installation is untouched (wherever it lives — the installer
+locates it dynamically, see below). Instead, a single bundle package `plugin/`
+is registered as an extra **bundle layer** of the web profile through the
 official mechanism:
 
 ```sh
@@ -27,14 +27,20 @@ dsh plugin --profile web add ./plugin
 That runs `pnpm add` in the profile and `reconcilePlugins` appends
 `dsh-arbitrary-host` to `dsh.profile.bundles` (now
 `[@deepseek-ai/dsh-base, @deepseek-ai/dsh-web-app, dsh-arbitrary-host]`).
-The dependency is a pnpm `link:` — the plugin dir stays the single source of
-truth, so edits are live (no reinstall for code changes).
+During local development the dependency is a pnpm `link:` — the plugin dir
+stays the single source of truth, so edits are live (no reinstall for code
+changes).
 
 The bundle's `cordis.patch.yml` uses the include patch dialect:
-the shipped `web-startup` / `webserver` / `web-runtime` rows are **disabled**
-and replacement rows are **inserted** under new ids. (The dialect cannot
-change a row's `name` — "name mismatch, skipping" — so disable + insert is
-the only non-invasive way to swap an implementation.)
+the shipped `web-startup` / `webserver` / `web-runtime` / `connection` rows
+are **disabled** and replacement rows are **inserted** under new ids. (The
+dialect cannot change a row's `name` — "name mismatch, skipping" — so disable
++ insert is the only non-invasive way to swap an implementation.)
+
+The connection replacement row is named with the bare package name
+(`name: 'dsh-arbitrary-host'`, like `dsh-webui-auth`): its main export is the
+connection implementation and its `./client` export is the restamped client
+bundle — so a single package carries both the server and browser halves.
 
 ### Update behavior
 
@@ -70,7 +76,8 @@ the only non-invasive way to swap an implementation.)
   loopback on the host, an HTTPS reverse proxy (`X-Forwarded-Proto: https`
   passes the gate), or a browser "insecure origins treated as secure" flag.
   `/api` and `/plugins` routes are untouched, so scripts/curl keep working.
-- `connection-plugin/` — **connection row replacement** (`dsh-arbitrary-host-connection`)
+- `plugin/lib/connection.js` — **connection row replacement** (row name
+  `dsh-arbitrary-host`)
   - The shipped `@deepseek-ai/dsh-client-connection` pins a set of methods
     (`settings.*`, `credentials.*`, `agentPreset.*`, `host.pickDirectory`,
     `host.openPath`, `llm.discoverModels`) to **loopback only** by design.
@@ -79,8 +86,8 @@ the only non-invasive way to swap an implementation.)
   - The replacement is the shipped transport verbatim (reuses the shipped
     `HostConnectionService`, `toFetchHandler`, fence, bridge, and WebSocket
     downlinks; the browser client bundle is a copy of the shipped one with
-    only the registration id restamped, re-synced by either installer), with the
-    loopback-only gate driven by a new row config
+    only the registration id restamped, re-synced by the installer), with
+    the loopback-only gate driven by a new row config
     `privilegedMethods` (default `[]` = none privileged).
   - With `privilegedMethods: []` every method still passes the outer
     DNS-rebinding fence (`trustedHosts`), so **only loopback or a declared
@@ -93,31 +100,39 @@ the only non-invasive way to swap an implementation.)
 ## Files
 
 ```
-plugin/                  the bundle package (pnpm link: dep of the web profile)
-  package.json           name, exports map, dsh.bundle.patch manifest
+plugin/                  the single bundle package (pnpm link: dep of the web profile)
+  package.json           name, exports map, dsh.bundle.patch + dsh.client manifest
   cordis.patch.yml       disable shipped rows + insert replacements
   lib/startup.js         web-startup replacement
   lib/webserver.js       WebServer subclass (relaxed host schema)
   lib/frontend-static.js gated SPA server (reuses shipped serveStatic)
   lib/glue.js            web-runtime replacement (LAN trust + gate mount)
-  node_modules -> global install   (lets the plugin's own imports resolve)
-connection-plugin/       connection row replacement (plain profile dependency)
-  lib/index.js           shipped transport, configurable privilegedMethods
-  lib/client.js          shipped client bundle, id restamped (generated at install time)
-  node_modules -> global install
-install.sh               bash installer — registers both packages via `dsh plugin` (idempotent)
-install.mjs              same installer in plain Node.js (no shell required)
-uninstall.sh             bash uninstaller — removes both packages again (idempotent)
-uninstall.mjs            same uninstaller in plain Node.js (no shell required)
+  lib/connection.js      connection row replacement (row name = the package name)
+  lib/client.js          restamped client bundle — GENERATED by install.mjs
+                         (see below; deliberately not committed)
+  node_modules -> global install   (lets the plugin's own imports resolve;
+                                    local link: development only)
+install.mjs              installer — registers the package via `dsh plugin` (idempotent, Node.js only)
+uninstall.mjs            uninstaller — removes the package again (idempotent, Node.js only)
 ```
+
+### Why `lib/client.js` is generated, not committed
+
+The connection row replaces the shipped `@deepseek-ai/dsh-client-connection`
+row, so its browser-half bundle must carry a different registration id. The
+bundle is a copy of the shipped client with only that id rewritten — ~10k
+lines of vendored shipped code. Committing it would make the repo carry a
+stale-by-construction copy (it must track every global `dsh` update), so the
+installer regenerates it from the CURRENT global install on every run.
+Consequence: a fully remote one-liner (`dsh plugin add github:...`) is not
+possible for the connection row — clone the repo and run `node install.mjs`
+instead (it performs the official `dsh plugin add` under the hood).
 
 ## Setup
 
-Either installer does the same thing (idempotent); pick the one you have a
-runtime for:
+The installer is idempotent (Node.js only, no shell script):
 
 ```sh
-./install.sh          # bash — needs node, dsh, pnpm on PATH
 node install.mjs      # Node.js only — no shell script
 dsh web --dump-config | grep arbitrary-host   # confirm the rows
 ```
@@ -128,7 +143,7 @@ hardcoded anywhere.
 
 ### How the global dsh install is located
 
-The installers need the global `node_modules` that holds the shipped
+The installer needs the global `node_modules` that holds the shipped
 `@deepseek-ai` packages (to sync the client bundle and to let the plugins'
 imports resolve). It is found regardless of how `dsh` was installed:
 
@@ -138,22 +153,20 @@ imports resolve). It is found regardless of how `dsh` was installed:
 3. standard layouts: `$BUN_INSTALL/install/global/node_modules`, then
    `npm root -g`, then `pnpm root -g`.
 
-If none matches, the installer prints where it looked and how to set the
+If none matches, it prints where it looked and how to set the
 override.
 
 ### Manual install (no scripts at all)
 
-The two `dsh plugin` commands are the entire official mechanism; the only
-extra step is the client-bundle sync, which needs the global path from
-`which dsh`:
+The `dsh plugin` command is the entire official mechanism; the only extra
+step is the client-bundle sync, which needs the global path from `which dsh`:
 
 ```sh
 # .../node_modules/@deepseek-ai/dsh/lib/bin.js -> up four levels to node_modules
 GLOBAL="$(dirname "$(dirname "$(dirname "$(dirname "$(readlink -f "$(command -v dsh)")")")")")"
 dsh plugin --profile web add ./plugin
-dsh plugin --profile web add ./connection-plugin
-cp "$GLOBAL/@deepseek-ai/dsh-client-connection/lib/client.js" connection-plugin/lib/client.js
-sed -i 's|id: "@deepseek-ai/dsh-client-connection"|id: "dsh-arbitrary-host-connection"|' connection-plugin/lib/client.js
+cp "$GLOBAL/@deepseek-ai/dsh-client-connection/lib/client.js" plugin/lib/client.js
+sed -i 's|id: "@deepseek-ai/dsh-client-connection"|id: "dsh-arbitrary-host"|' plugin/lib/client.js
 ```
 
 (`$GLOBAL` resolves to `.../node_modules` for bun/npm symlinked bins; for
@@ -162,15 +175,14 @@ other layouts set it to the root that contains `@deepseek-ai`.)
 ## Uninstall
 
 ```sh
-./uninstall.sh        # bash (idempotent; restores the shipped rows automatically)
-node uninstall.mjs    # Node.js equivalent
+node uninstall.mjs    # idempotent; restores the shipped rows automatically
 ```
 
-`uninstall.sh` / `uninstall.mjs` remove both packages from the profile's
+`uninstall.mjs` removes the package from the profile's
 dependencies (`dsh plugin ... remove` reconciles `dsh.profile.bundles`), so
 the shipped `web-startup` / `webserver` / `web-runtime` / `connection` rows
 come back on the next boot, and clean the `node_modules` symlinks / sync
-marker that the installers created inside the plugin dirs. Your source files
+marker that the installer created inside the plugin dir. Your source files
 are never touched.
 
 ## Usage

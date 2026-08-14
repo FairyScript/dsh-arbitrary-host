@@ -1,16 +1,16 @@
 {
   "name": "dsh-arbitrary-host",
   "version": "0.1.0",
-  "private": true,
-  "description": "Non-invasive dsh web bundle layer: accepts an arbitrary --host, gates the app behind secure contexts, and auto-trusts a concrete LAN-IP bind. Overrides shipped rows by id; ships no modifications to @deepseek-ai packages.",
+  "description": "Non-invasive dsh web bundle layer: accepts an arbitrary --host, gates the app behind secure contexts, auto-trusts a concrete LAN-IP bind, and makes the connection privileged-method gate configurable. Overrides shipped rows by id; ships no modifications to @deepseek-ai packages.",
   "type": "module",
-  "main": "./lib/glue.js",
+  "main": "./lib/connection.js",
   "exports": {
-    ".": "./lib/glue.js",
+    ".": "./lib/connection.js",
     "./startup": "./lib/startup.js",
     "./webserver": "./lib/webserver.js",
     "./frontend-static": "./lib/frontend-static.js",
     "./glue": "./lib/glue.js",
+    "./client": "./lib/client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
@@ -22,6 +22,11 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [],
+      "platform": "web",
+      "immediately": true
     }
   }
 }
