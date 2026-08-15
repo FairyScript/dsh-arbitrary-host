@@ -130,12 +130,22 @@ instead (it performs the official `dsh plugin add` under the hood).
 
 ## Setup
 
-The installer is idempotent (Node.js only, no shell script):
+The installer is idempotent (Node.js only, no shell script — and no pnpm
+requirement):
 
 ```sh
-node install.mjs      # Node.js only — no shell script
+node install.mjs      # Node.js only — no shell script, pnpm optional
 dsh web --dump-config | grep arbitrary-host   # confirm the rows
 ```
+
+Registration prefers the official `dsh plugin` mechanism when `pnpm` is on
+`PATH` (it also maintains the profile's `pnpm-lock.yaml`); when pnpm is
+absent the installer falls back to an equivalent pure-Node registration
+(profile manifest dependency + bundle layer + `node_modules` link — the same
+state `dsh plugin add` produces; the next `dsh plugin`/`pnpm` run in the
+profile reconciles the lockfile from the manifest). `uninstall.mjs` mirrors
+this. The loader and the boot never read the pnpm lockfile, so both paths
+produce a profile that boots identically (verified).
 
 Both honor `DSH_PROFILE` (default `web`) and `DSH_GLOBAL_NODE_MODULES`
 (override for the global `node_modules`). No machine-specific path is
@@ -145,13 +155,29 @@ hardcoded anywhere.
 
 The installer needs the global `node_modules` that holds the shipped
 `@deepseek-ai` packages (to sync the client bundle and to let the plugins'
-imports resolve). It is found regardless of how `dsh` was installed:
+imports resolve). It is found regardless of how `dsh` was installed, using
+only Node built-ins (no `sh`, no `npm`/`pnpm` CLI probes — cross-platform):
 
 1. `DSH_GLOBAL_NODE_MODULES`, if set;
-2. `which dsh` → resolve the binary's real location → walk up (works for
-   `bun i -g` and `npm i -g`);
-3. standard layouts: `$BUN_INSTALL/install/global/node_modules`, then
-   `npm root -g`, then `pnpm root -g`.
+2. the deployment the `dsh` binary on `PATH` resolves to — realpath the
+   binary, then walk up probing both each directory and its `node_modules`
+   (the second probe finds package-own dependency trees, e.g. the
+   `.../@deepseek-ai/dsh/node_modules` layout mise/pnpm produce);
+3. the global root of the node running the installer
+   (`dirname(process.execPath)/../lib/node_modules` and friends), which
+   covers mise / nvm / npm layouts even when `dsh` is not on `PATH`;
+4. standard layouts: `$BUN_INSTALL/install/global/node_modules`, then
+   npm-style prefix roots (best effort).
+
+Only roots that actually hold the shipped
+`@deepseek-ai/dsh-client-connection/lib/client.js` are accepted, and the
+chosen root is **probe-checked for compatibility**: if its own
+`@deepseek-ai/dsh-host-apiproxy` calls `z.looseObject`, its `zod` must export
+it, or the installer aborts with a clear message. (This is the failure the
+probe exists for: a *wrong* root — e.g. an unrelated tool's global install
+carrying `@deepseek-ai` packages as transitive dependencies with a different
+`zod` — makes the very first boot die with
+`z$1.looseObject is not a function` when the connection row is imported.)
 
 If none matches, it prints where it looked and how to set the
 override.
